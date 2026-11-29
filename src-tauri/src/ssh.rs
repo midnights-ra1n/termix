@@ -143,11 +143,13 @@ pub fn known_agents() -> Vec<(String, String)> {
     if let Some(s) = shell_env_agent().filter(|s| alive(s)) {
         out.insert(0, ("Shell ($SSH_AUTH_SOCK)".into(), s));
     }
-    if cfg!(windows) {
-        out.push(("OpenSSH (Windows, KeePassXC, Bitwarden, 1Password)".into(), r"\\.\pipe\openssh-ssh-agent".into()));
+    if cfg!(windows) && !out.iter().any(|(_, p)| p.eq_ignore_ascii_case(WIN_PIPE)) {
+        out.push(("OpenSSH (Windows, KeePassXC, Bitwarden, 1Password)".into(), WIN_PIPE.into()));
     }
     out
 }
+
+const WIN_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
 fn shell_env_agent() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
@@ -160,67 +162,184 @@ fn shell_env_agent() -> Option<String> {
 fn alive(sock: &str) -> bool {
     #[cfg(unix)]
     return std::os::unix::net::UnixStream::connect(sock).is_ok();
+    // Windows agents are named pipes: a Unix socket path (Mac paths, Git Bash's SSH_AUTH_SOCK) can never work.
     #[cfg(not(unix))]
-    return !sock.is_empty();
+    return sock.replace('/', "\\").to_ascii_lowercase().starts_with(r"\\.\pipe\")
+        && match std::fs::OpenOptions::new().read(true).write(true).open(sock) {
+            Ok(_) => true,
+            Err(e) => e.raw_os_error() == Some(231), // ERROR_PIPE_BUSY: up, every instance is serving a client
+        };
 }
 
 pub fn resolve_agent(configured: &str) -> Option<String> {
-    if cfg!(windows) {
-        let s = configured.trim();
-        return Some(if s.is_empty() { r"\\.\pipe\openssh-ssh-agent".into() } else { s.into() });
-    }
     // A forced socket that is dead (stale file) falls back to auto-detection instead of a password prompt.
     let forced = expand(configured).to_string_lossy().into_owned();
     if !configured.trim().is_empty() && alive(&forced) {
         return Some(forced);
     }
-    ssh_config_agent().filter(|s| alive(s)).or_else(|| shell_env_agent().filter(|s| alive(s)))
+    ssh_config_agent()
+        .filter(|s| alive(s))
+        .or_else(|| shell_env_agent().filter(|s| alive(s)))
+        // Even if down right now: auth_agent then falls back to Pageant.
+        .or_else(|| cfg!(windows).then(|| WIN_PIPE.into()))
 }
 
-async fn agent_try<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    h: &mut Handle<Client>,
-    user: &str,
-    mut agent: AgentClient<S>,
-) -> Result<bool> {
-    let hash = h.best_supported_rsa_hash().await?.flatten();
-    for id in agent.request_identities().await? {
-        let AgentIdentity::PublicKey { key, .. } = id else { continue };
-        if let Ok(AuthResult::Success) = h.authenticate_publickey_with(user, key, hash, &mut agent).await {
-            return Ok(true);
+/// sshd counts every rejected key toward MaxAuthTries (6 by default) and hangs up past it, logging an error that
+/// fail2ban bans on: stay under it and go on with a fresh connection, so an agent full of keys reaches the right one.
+const MAX_TRIES: usize = 5;
+
+struct Conn<'a> {
+    host: &'a Host,
+    keepalive: u64,
+    h: Handle<Client>,
+    tries: usize,
+    max: usize,
+}
+
+impl Conn<'_> {
+    /// Before each auth attempt: a new connection once this one's budget is spent or the server hung up.
+    async fn ready(&mut self) -> Result<&mut Handle<Client>> {
+        if self.tries >= self.max || self.h.is_closed() {
+            self.h = dial(self.host, self.keepalive).await?;
+            self.tries = 0;
         }
+        self.tries += 1;
+        Ok(&mut self.h)
     }
-    Ok(false)
-}
 
-async fn auth_agent(h: &mut Handle<Client>, user: &str, sock: &str) -> Result<bool> {
-    #[cfg(unix)]
-    {
-        agent_try(h, user, AgentClient::connect_uds(sock).await?).await
-    }
-    #[cfg(windows)]
-    {
-        agent_try(h, user, AgentClient::connect_named_pipe(sock).await?).await
+    /// The server hung up on this attempt (it rejected the key, then hit its MaxAuthTries): keep under its limit.
+    fn hung_up(&mut self) {
+        self.max = self.tries.saturating_sub(1).clamp(1, self.max);
+        self.tries = self.max;
     }
 }
 
-// ---------- connect ----------
-
-pub async fn connect(host: &Host, agent_sock: Option<String>, password: Option<String>, keepalive: u64) -> Result<Handle<Client>> {
+async fn dial(host: &Host, keepalive: u64) -> Result<Handle<Client>> {
     let cfg = Arc::new(client::Config {
         keepalive_interval: (keepalive > 0).then(|| Duration::from_secs(keepalive)),
         inactivity_timeout: None,
         ..Default::default()
     });
     let port = if host.port == 0 { 22 } else { host.port };
-    let user = if host.user.is_empty() { whoami() } else { host.user.clone() };
     let addr = (host.host.as_str(), port);
-    let mut h = tokio::time::timeout(Duration::from_secs(15), client::connect(cfg, addr, Client { host: host.host.clone(), port }))
+    Ok(tokio::time::timeout(Duration::from_secs(15), client::connect(cfg, addr, Client { host: host.host.clone(), port }))
         .await
-        .map_err(|_| anyhow!("délai de connexion dépassé"))??;
+        .map_err(|_| anyhow!("délai de connexion dépassé"))??)
+}
+
+fn fingerprint(k: &russh::keys::PublicKey) -> String {
+    k.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+}
+
+/// The host's own key (file or vault), whose public half is readable without the passphrase: tried first, like ssh -i.
+fn own_key(host: &Host) -> Option<String> {
+    let pem = if !host.key_path.is_empty() {
+        std::fs::read_to_string(expand(&host.key_path)).ok()?
+    } else if !host.key_id.is_empty() {
+        secret_get(&format!("key:{}", host.key_id))?
+    } else {
+        return None;
+    };
+    Some(fingerprint(russh::keys::PrivateKey::from_openssh(pem.trim()).ok()?.public_key()))
+}
+
+/// Agent key that last opened each host (fingerprints, agent-keys.json): tried right after the host's own key.
+fn last_keys() -> HashMap<String, String> {
+    std::fs::read_to_string(crate::config::dir().join("agent-keys.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn remember_key(host_id: &str, fp: String) {
+    let mut m = last_keys();
+    if m.get(host_id) != Some(&fp) {
+        m.insert(host_id.into(), fp);
+        if let Ok(json) = serde_json::to_vec(&m) {
+            let _ = crate::config::write_atomic(&crate::config::dir().join("agent-keys.json"), &json);
+        }
+    }
+}
+
+/// Own key, then last good key, then the agent's order.
+fn order_keys(keys: &mut [russh::keys::PublicKey], own: Option<&str>, last: Option<&str>) {
+    keys.sort_by_cached_key(|k| {
+        let f = fingerprint(k);
+        (own != Some(f.as_str()), last != Some(f.as_str()))
+    });
+}
+
+async fn agent_try<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    c: &mut Conn<'_>,
+    user: &str,
+    mut agent: AgentClient<S>,
+) -> Result<bool> {
+    let mut keys: Vec<_> = agent
+        .request_identities()
+        .await?
+        .into_iter()
+        .filter_map(|id| match id {
+            AgentIdentity::PublicKey { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    let own = Some(c.host.agent_key.clone()).filter(|f| !f.is_empty()).or_else(|| own_key(c.host));
+    order_keys(&mut keys, own.as_deref(), last_keys().get(&c.host.id).map(String::as_str));
+    for key in keys {
+        let h = c.ready().await?;
+        let hash = h.best_supported_rsa_hash().await?.flatten();
+        match h.authenticate_publickey_with(user, key.clone(), hash, &mut agent).await {
+            Ok(AuthResult::Success) => {
+                remember_key(&c.host.id, fingerprint(&key));
+                return Ok(true);
+            }
+            // russh reports a dropped connection as a failure with no methods left; a real refusal lists some.
+            Ok(AuthResult::Failure { remaining_methods, .. }) if remaining_methods.is_empty() => c.hung_up(),
+            _ => {} // refused, or the agent declined to sign (locked, user said no): next key
+        }
+    }
+    Ok(false)
+}
+
+/// The agent's keys as (comment, algorithm, SHA256 fingerprint), for the key pickers.
+pub async fn agent_keys(sock: &str) -> Result<Vec<(String, String, String)>> {
+    #[cfg(unix)]
+    let ids = AgentClient::connect_uds(sock).await?.request_identities().await?;
+    #[cfg(windows)]
+    let ids = match AgentClient::connect_named_pipe(sock).await {
+        Ok(mut a) => a.request_identities().await?,
+        Err(_) => AgentClient::connect_pageant().await?.request_identities().await?,
+    };
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| match id {
+            AgentIdentity::PublicKey { key, comment } => Some((comment, key.algorithm().to_string(), fingerprint(&key))),
+            _ => None,
+        })
+        .collect())
+}
+
+async fn auth_agent(c: &mut Conn<'_>, user: &str, sock: &str) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        agent_try(c, user, AgentClient::connect_uds(sock).await?).await
+    }
+    #[cfg(windows)]
+    {
+        match AgentClient::connect_named_pipe(sock).await {
+            Ok(a) => agent_try(c, user, a).await,
+            // No OpenSSH pipe: KeePassXC and PuTTY serve keys through Pageant by default.
+            Err(_) => agent_try(c, user, AgentClient::connect_pageant().await?).await,
+        }
+    }
+}
+
+// ---------- connect ----------
+
+pub async fn connect(host: &Host, agent_sock: Option<String>, password: Option<String>, keepalive: u64) -> Result<Handle<Client>> {
+    let user = if host.user.is_empty() { whoami() } else { host.user.clone() };
+    let mut c = Conn { host, keepalive, h: dial(host, keepalive).await?, tries: 0, max: MAX_TRIES };
 
     if let Some(sock) = agent_sock {
-        match auth_agent(&mut h, &user, &sock).await {
-            Ok(true) => return Ok(h),
+        match auth_agent(&mut c, &user, &sock).await {
+            Ok(true) => return Ok(c.h),
             Ok(false) => {}
             Err(e) => eprintln!("agent SSH indisponible ({sock}): {e}"),
         }
@@ -234,14 +353,15 @@ pub async fn connect(host: &Host, agent_sock: Option<String>, password: Option<S
             None => russh::keys::load_secret_key(expand(&host.key_path), pass.as_deref())
                 .with_context(|| format!("lecture de la clé {}", host.key_path))?,
         };
+        let h = c.ready().await?;
         let hash = h.best_supported_rsa_hash().await?.flatten();
         if h.authenticate_publickey(&user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await?.success() {
-            return Ok(h);
+            return Ok(c.h);
         }
     }
     if let Some(pw) = password.or_else(|| secret_get(&host.id)) {
-        if h.authenticate_password(&user, pw).await?.success() {
-            return Ok(h);
+        if c.ready().await?.authenticate_password(&user, pw).await?.success() {
+            return Ok(c.h);
         }
         bail!("authentification refusée");
     }
@@ -676,6 +796,21 @@ mod history_tests {
 
 #[cfg(all(test, unix))]
 mod agent_tests {
+    #[test]
+    fn own_then_last_key_first() {
+        let k = |s: &str| russh::keys::PublicKey::from_openssh(s).unwrap();
+        let a = k("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBsuDr2gL7xM0nBWp9yD1rI4o0D4nKQ9wJmQPGnTGcKw a");
+        let b = k("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl b");
+        let c = k("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH6n2ZB0Kp0r5bqHj6xQ0C4bQe8m3rT5o9y3cHkO7bZb c");
+        let (fb, fc) = (super::fingerprint(&b), super::fingerprint(&c));
+        let mut v = vec![a.clone(), b.clone(), c.clone()];
+        super::order_keys(&mut v, Some(&fc), Some(&fb));
+        assert_eq!(v, vec![c.clone(), b.clone(), a.clone()]);
+        let mut v = vec![a.clone(), b.clone(), c.clone()];
+        super::order_keys(&mut v, None, None);
+        assert_eq!(v, vec![a, b, c]);
+    }
+
     #[test]
     fn stale_agent_socket_is_skipped() {
         let dir = std::env::temp_dir().join(format!("rt-agent-{}", std::process::id()));

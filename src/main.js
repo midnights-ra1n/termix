@@ -3,7 +3,7 @@ import "./style.css";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { S, h, icon, invoke, modal, field, toast, isMac, contextMenu } from "./ui.js";
+import { S, h, icon, invoke, modal, field, toast, isMac, contextMenu, readClipboard } from "./ui.js";
 import { THEMES, resolveTheme, applyTheme, xtermTheme } from "./themes.js";
 import { t, setLanguage, LANGS, menuLabels } from "./i18n.js";
 import { initHosts, render as renderHosts, renderStatus, editHost, editFolder, exportHosts, importHosts } from "./hosts.js";
@@ -114,7 +114,7 @@ addEventListener("contextmenu", (e) => {
   contextMenu(e, [
     { label: t("cut"), icon: "cut", disabled: !sel || ro, action: () => document.execCommand("cut") },
     { label: t("copy"), icon: "copy", disabled: !sel, action: () => document.execCommand("copy") },
-    { label: t("paste"), icon: "paste", disabled: ro, action: async () => document.execCommand("insertText", false, await navigator.clipboard.readText()) },
+    { label: t("paste"), icon: "paste", disabled: ro, action: async () => document.execCommand("insertText", false, await readClipboard()) },
     "-",
     { label: t("select_all"), icon: "selectAll", action: () => el.select() },
   ]);

@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { S, h, icon, invoke, modal, field, toast, statusDot, uid, saveHosts, contextMenu, hostIcon } from "./ui.js";
+import { S, h, icon, invoke, modal, field, toast, statusDot, uid, saveHosts, contextMenu, hostIcon, readClipboard } from "./ui.js";
 import { t as tr } from "./i18n.js";
 import { Suggest } from "./suggest.js";
 import logo from "../assets/icon-rounded.svg";
@@ -94,8 +94,9 @@ class Pane {
       if (!this.suggest.handleKey(e)) return false;
       // Ctrl+Shift+C/V on Linux/Windows (Cmd+C/V on macOS come from the native Edit menu).
       if (e.type === "keydown" && e.ctrlKey && e.shiftKey && !isMacPlatform()) {
-        if (e.code === "KeyC") { navigator.clipboard.writeText(term.getSelection()); return false; }
-        if (e.code === "KeyV") { navigator.clipboard.readText().then((t) => term.paste(t)); return false; }
+        // preventDefault: the webview would also paste (Ctrl+Shift+V = paste as plain text) and xterm got it twice.
+        if (e.code === "KeyC") { e.preventDefault(); navigator.clipboard.writeText(term.getSelection()); return false; }
+        if (e.code === "KeyV") { e.preventDefault(); readClipboard().then((t) => term.paste(t)); return false; }
       }
       return true;
     });
@@ -185,7 +186,7 @@ class Pane {
     contextMenu(e, [
       ...(term ? [
         { label: tr("ctx_copy"), icon: "copy", disabled: !term.hasSelection(), action: () => navigator.clipboard.writeText(term.getSelection()) },
-        { label: tr("ctx_paste"), icon: "paste", action: async () => term.paste(await navigator.clipboard.readText()) },
+        { label: tr("ctx_paste"), icon: "paste", action: async () => term.paste(await readClipboard()) },
         { label: tr("ctx_select_all"), icon: "selectAll", action: () => term.selectAll() },
         { label: tr("ctx_clear"), icon: "clear", action: () => this.clearScreen() },
         "-",
@@ -305,7 +306,7 @@ export function quickHost(spec) {
   if (!m || port < 1 || port > 65535) return null;
   const host = m[2].replace(/^\[|\]$/g, ""), user = m[1] || "";
   const name = `${user ? user + "@" : ""}${m[2]}${port !== 22 ? ":" + port : ""}`;
-  return { id: "quick:" + name, name, host, port, user, key_path: "", key_id: "", description: "", icon: "terminal", tags: [], folder: null, favorite: false, tmux: "" };
+  return { id: "quick:" + name, name, host, port, user, key_path: "", key_id: "", agent_key: "", description: "", icon: "terminal", tags: [], folder: null, favorite: false, tmux: "" };
 }
 
 /** Connect to user@host:port without saving it first (or saving it on the way). */
@@ -313,13 +314,24 @@ export async function quickConnect(open = (x) => openHost(x)) {
   const input = h("input", { placeholder: "user@example.com:22", autofocus: true, "aria-label": tr("quick_connect") });
   const save = h("input", { type: "checkbox", className: "switch" });
   const err = h("p.error.small", { role: "alert" });
+  const [keys, agent] = await Promise.all([invoke("keys").catch(() => []), invoke("agent_keys").catch(() => [])]);
+  // "k:<id>" = an added key, "a:<fingerprint>" = an agent key tried first; empty = agent, then password.
+  const key = h("select", {}, h("option", { value: "" }, tr("quick_key_auto")),
+    keys.length ? h("optgroup", { label: tr("quick_keys_added") }, ...keys.map((k) =>
+      h("option", { value: "k:" + k.id }, `${k.name || k.id} — ${tr(k.synced ? "key_where_synced" : "key_where_local")}`))) : null,
+    agent.length ? h("optgroup", { label: tr("quick_keys_agent") }, ...agent.map(([comment, algo, fp]) =>
+      h("option", { value: "a:" + fp, title: fp }, `${comment || algo} — ${fp.slice(7, 19)}…`))) : null);
   const host = await modal(tr("quick_connect"), (close) => h("form.grid", { onsubmit: (e) => {
       e.preventDefault();
       const x = quickHost(input.value);
       if (!x) return (err.textContent = tr("quick_bad"));
+      const [kind, v] = [key.value.slice(0, 2), key.value.slice(2)];
+      if (kind === "k:") x.key_id = v;
+      if (kind === "a:") x.agent_key = v;
       close(x);
     } },
     h("div.span2", {}, field(tr("quick_target"), input, tr("quick_hint"))),
+    h("div.span2", {}, field(tr("quick_key"), key)),
     h("label.toggle.span2", {}, h("span", {}, tr("quick_save")), save), h("div.span2", {}, err),
     h("footer.span2", {}, h("button.btn", { type: "button", onclick: () => close(null) }, tr("cancel")), h("button.btn.primary", { type: "submit" }, tr("connect")))));
   if (!host) return;

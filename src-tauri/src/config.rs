@@ -372,6 +372,8 @@ pub struct Host {
     pub key_path: String,
     /// Key stored in the sync vault (`key:<id>` record), used when no key file is set.
     pub key_id: String,
+    /// SHA256 fingerprint of the agent key to try first (quick connect's key choice).
+    pub agent_key: String,
     pub description: String,
     pub icon: String,
     pub tags: Vec<String>,

@@ -1,7 +1,7 @@
 // Windows/Linux title bar: the same menus as the macOS menu bar (one model in Rust, `get_menu`),
 // then Windows-style minimize / maximize / close buttons. macOS keeps its native menu bar.
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { h, invoke } from "./ui.js";
+import { h, invoke, readClipboard } from "./ui.js";
 import { t } from "./i18n.js";
 import { focused } from "./panes.js";
 import appIcon from "../src-tauri/icons/32x32.png";
@@ -17,7 +17,7 @@ const NATIVE = {
   redo: ["Ctrl+Y", exec("redo")],
   cut: ["Ctrl+X", exec("cut")],
   copy: ["Ctrl+Shift+C", () => { const x = term(); x ? navigator.clipboard.writeText(x.getSelection()) : document.execCommand("copy"); }],
-  paste: ["Ctrl+Shift+V", async () => { const x = term(), s = await navigator.clipboard.readText(); x ? x.paste(s) : document.execCommand("insertText", false, s); }],
+  paste: ["Ctrl+Shift+V", async () => { const x = term(), s = await readClipboard(); x ? x.paste(s) : document.execCommand("insertText", false, s); }],
   select_all: ["Ctrl+A", () => { const x = term(); x ? x.selectAll() : document.execCommand("selectAll"); }],
   fullscreen: ["F11", toggleFullscreen],
   minimize: ["", () => win.minimize()],

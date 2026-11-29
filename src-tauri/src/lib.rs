@@ -242,6 +242,15 @@ async fn detect_agents() -> Vec<(String, String)> {
     tokio::task::spawn_blocking(ssh::known_agents).await.unwrap_or_default()
 }
 
+/// Keys the SSH agent holds right now (empty when there is none or it doesn't answer).
+#[tauri::command]
+async fn agent_keys(st: State<'_, AppState>) -> R<Vec<(String, String, String)>> {
+    let sock = st.settings.lock().unwrap().ssh.agent_socket.clone();
+    let Some(sock) = tokio::task::spawn_blocking(move || ssh::resolve_agent(&sock)).await.map_err(e)? else { return Ok(vec![]) };
+    // A wedged agent (Windows pipe busy forever, vault prompt) must not freeze the dialog.
+    Ok(tokio::time::timeout(std::time::Duration::from_secs(3), ssh::agent_keys(&sock)).await.ok().and_then(|r| r.ok()).unwrap_or_default())
+}
+
 // ---------- ssh ----------
 
 #[tauri::command]
@@ -803,6 +812,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_window_state::Builder::new().with_state_flags(WINDOW_STATE).build())
         .manage(AppState {
             settings: Mutex::new(settings.clone()),
@@ -882,7 +892,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            read_image, import_background, window_blur, reduce_transparency, boot, app_ready, set_labels, get_menu, menu_click, host_status, refresh_status, save_settings, get_hosts, save_hosts, export_hosts, read_hosts_file, set_secret, has_secret, detect_agents,
+            read_image, import_background, window_blur, reduce_transparency, boot, app_ready, set_labels, get_menu, menu_click, host_status, refresh_status, save_settings, get_hosts, save_hosts, export_hosts, read_hosts_file, set_secret, has_secret, detect_agents, agent_keys,
             ssh_connect, recent_sessions, ssh_write, ssh_resize, ssh_close, ssh_stats, ssh_history, docker_ps, tmux_list, tmux_kill,
             sftp_list, sftp_download, sftp_upload, sftp_mkdir, sftp_remove, sftp_rename, sftp_chmod, sftp_touch,
             check_update, install_update,

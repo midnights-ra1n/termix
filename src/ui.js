@@ -25,6 +25,8 @@ export const S = {
 };
 export const isMac = () => S.platform === "macos";
 export { invoke };
+// Native read: navigator.clipboard.readText() asks permission (WebView2 popup, WebKit "Paste" bubble).
+export const readClipboard = () => invoke("plugin:clipboard-manager|read_text").catch(() => "");
 
 /** Icons offered for hosts (built-in set). */
 export const HOST_ICONS = {
