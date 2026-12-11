@@ -232,7 +232,7 @@ async fn ssh_connect(a: &Value) -> R<()> {
         Some(h) => h,
         None => HostsDoc::load().hosts.into_iter().find(|h| h.id == s("host_id")).ok_or("hôte introuvable")?,
     };
-    // A key file synced from a computer (~/.ssh/id_ed25519) doesn't exist here: fall back to the vault key or password.
+    // A key file synced from a computer (~/.ssh/id_ed25519) doesn't exist here: fall back to the saved keys or password.
     if !host.key_path.is_empty() && !std::path::Path::new(&host.key_path).is_file() {
         host.key_path.clear();
     }

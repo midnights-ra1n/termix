@@ -65,6 +65,10 @@ final class TermSession: Identifiable {
             if remember, let password { _ = try? await Core.call("set_secret", ["id": host.id, "value": password]) }
         } catch let e as Core.Failure where e.message.contains("NEED_PASSWORD") {
             askPassword = true
+        } catch let e as Core.Failure where e.message.contains("authentification refusée") {
+            // A wrong or changed password: ask again rather than leave a dead end (the new one can replace the saved one).
+            phase = .closed("Mot de passe refusé")
+            askPassword = true
         } catch {
             phase = .closed(error.localizedDescription)
         }

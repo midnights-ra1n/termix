@@ -75,7 +75,7 @@ struct KeysView: View {
         } message: {
             Text(deleting?.synced == true
                  ? "Elle disparaîtra de tous vos appareils synchronisés."
-                 : "Les hôtes qui l'utilisent passeront au mot de passe.")
+                 : "Les hôtes qui l'utilisaient essaieront vos autres clés, puis le mot de passe.")
         }
         .confirmationDialog(moving.map { $0.synced ? "Synchroniser \($0.keys.count) clé(s) ?" : "Garder \($0.keys.count) clé(s) sur cet appareil ?" } ?? "",
                             isPresented: Binding(get: { moving != nil }, set: { if !$0 { moving = nil } }), titleVisibility: .visible) {
@@ -130,11 +130,10 @@ struct KeysView: View {
     }
 }
 
-/// Adds a private key from the clipboard or a file. `onImport` gets the new key's id.
+/// Adds a private key from the clipboard or a file.
 struct KeyImportView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    var onImport: (String) -> Void = { _ in }
     @State private var text = ""
     @State private var name = ""
     @State private var sync = true
@@ -209,9 +208,8 @@ struct KeyImportView: View {
         busy = true
         defer { busy = false }
         do {
-            let id = try await Core.call("import_key", ["pem": text, "name": name, "sync": canSync && sync], as: String.self)
+            _ = try await Core.call("import_key", ["pem": text, "name": name, "sync": canSync && sync], as: String.self)
             await model.reloadKeys()
-            onImport(id)
             dismiss()
         } catch {
             model.error = error.localizedDescription

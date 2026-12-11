@@ -53,7 +53,7 @@ struct TerminalScreen: View {
                 SecureField("Mot de passe", text: $password)
                 Button("Se connecter et mémoriser") { connect(remember: true) }
                 Button("Se connecter") { connect(remember: false) }
-                Button("Annuler", role: .cancel) { session.phase = .closed(nil) }
+                Button("Annuler", role: .cancel) { if session.phase == .connecting { session.phase = .closed(nil) } }
             } message: {
                 Text(session.host.address)
             }

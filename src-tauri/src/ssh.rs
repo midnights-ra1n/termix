@@ -1,4 +1,4 @@
-//! SSH sessions: auth (agent → key file → password), PTY shell, SFTP and server stats.
+//! SSH sessions: auth (agent → host key → saved keys → password), PTY shell, SFTP and server stats.
 use crate::config::{secret_get, Host};
 use anyhow::{anyhow, bail, Context, Result};
 use russh::client::{self, AuthResult, Handle};
@@ -243,7 +243,7 @@ fn own_key(host: &Host) -> Option<String> {
     Some(fingerprint(russh::keys::PrivateKey::from_openssh(pem.trim()).ok()?.public_key()))
 }
 
-/// Agent key that last opened each host (fingerprints, agent-keys.json): tried right after the host's own key.
+/// Agent or saved key that last opened each host (fingerprints, agent-keys.json): tried right after the host's own key.
 fn last_keys() -> HashMap<String, String> {
     std::fs::read_to_string(crate::config::dir().join("agent-keys.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -256,6 +256,20 @@ fn remember_key(host_id: &str, fp: String) {
             let _ = crate::config::write_atomic(&crate::config::dir().join("agent-keys.json"), &json);
         }
     }
+}
+
+/// Keys saved in Termix (vault and this device's) but the one `connect` already tried, the last that opened this
+/// host first. Passphrase-protected ones open only with the host's passphrase, else they're skipped.
+fn saved_keys(host: &Host, pass: Option<&str>) -> Vec<russh::keys::PrivateKey> {
+    let tried = if host.key_path.is_empty() { host.key_id.as_str() } else { "" };
+    let last = last_keys().remove(&host.id);
+    let mut keys: Vec<_> = crate::syncd::keys()
+        .iter()
+        .filter_map(|k| k["id"].as_str().filter(|id| *id != tried).and_then(|id| secret_get(&format!("key:{id}"))))
+        .filter_map(|pem| russh::keys::decode_secret_key(&pem, pass).ok())
+        .collect();
+    keys.sort_by_cached_key(|k| last.as_deref() != Some(fingerprint(k.public_key()).as_str()));
+    keys
 }
 
 /// Own key, then last good key, then the agent's order.
@@ -345,9 +359,9 @@ pub async fn connect(host: &Host, agent_sock: Option<String>, password: Option<S
         }
     }
     // A key file wins; otherwise a key from the sync vault.
+    let pass = secret_get(&format!("{}:passphrase", host.id));
     let vault_pem = if host.key_path.is_empty() && !host.key_id.is_empty() { secret_get(&format!("key:{}", host.key_id)) } else { None };
     if !host.key_path.is_empty() || vault_pem.is_some() {
-        let pass = secret_get(&format!("{}:passphrase", host.id));
         let key = match &vault_pem {
             Some(pem) => russh::keys::decode_secret_key(pem, pass.as_deref()).context("lecture de la clé synchronisée")?,
             None => russh::keys::load_secret_key(expand(&host.key_path), pass.as_deref())
@@ -357,6 +371,20 @@ pub async fn connect(host: &Host, agent_sock: Option<String>, password: Option<S
         let hash = h.best_supported_rsa_hash().await?.flatten();
         if h.authenticate_publickey(&user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await?.success() {
             return Ok(c.h);
+        }
+    }
+    // Then the other saved keys, like an agent would: nothing to pick per host (and the only way on iOS).
+    for key in saved_keys(host, pass.as_deref()) {
+        let fp = fingerprint(key.public_key());
+        let h = c.ready().await?;
+        let hash = h.best_supported_rsa_hash().await?.flatten();
+        match h.authenticate_publickey(&user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await? {
+            AuthResult::Success => {
+                remember_key(&host.id, fp);
+                return Ok(c.h);
+            }
+            AuthResult::Failure { remaining_methods, .. } if remaining_methods.is_empty() => c.hung_up(),
+            _ => {}
         }
     }
     if let Some(pw) = password.or_else(|| secret_get(&host.id)) {

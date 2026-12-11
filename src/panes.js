@@ -105,8 +105,8 @@ class Pane {
     this.ro.observe(box);
     this.focusTarget = term;
     this.refit();
+    updateTabTitles(); // before focusing: render() re-attaches the panes, which drops the focus
     if (current?.focused === this) { term.focus(); events.dispatchEvent(new Event("focus")); }
-    updateTabTitles();
   }
   async askPassword(host) {
     const pw = h("input", { type: "password", autofocus: true, autocomplete: "off" });

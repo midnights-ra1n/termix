@@ -47,7 +47,7 @@ struct HostEditor: View {
                             }
                         }
                         Picker("Clé SSH", selection: $host.keyId) {
-                            Text("Aucune").tag("")
+                            Text("Automatique").tag("")
                             ForEach(model.keys) { k in
                                 Label(k.name, systemImage: k.synced ? "arrow.triangle.2.circlepath" : "iphone").tag(k.id)
                             }
@@ -56,16 +56,17 @@ struct HostEditor: View {
                             }
                         }
                         Button("Ajouter une clé…", systemImage: "key") { addingKey = true }
-                        if !host.keyId.isEmpty {
+                        // An encrypted key (no readable public half) opens only with the passphrase given here.
+                        if !host.keyId.isEmpty || model.keys.contains(where: \.kind.isEmpty) {
                             SecureField("Phrase de passe de la clé", text: $passphrase)
                         }
                     } header: {
                         Text("Authentification")
                     } footer: {
                         if !host.keyPath.isEmpty {
-                            Text("Fichier de clé de l'ordinateur (\(host.keyPath)) : absent de cet appareil, la clé choisie ici ou le mot de passe sont utilisés.")
+                            Text("Fichier de clé de l'ordinateur (\(host.keyPath)) : absent de cet appareil, vos clés puis le mot de passe sont essayés.")
                         } else {
-                            Text("Les clés de Réglages › Clés SSH, dont celles de la synchro une fois le coffre déverrouillé.")
+                            Text("En automatique, Termix essaie chacune de vos clés (Réglages › Clés SSH, dont celles de la synchro), en commençant par la dernière qui a fonctionné, puis le mot de passe. Une clé choisie est essayée en premier.")
                         }
                     }
 
@@ -128,7 +129,7 @@ struct HostEditor: View {
                         .disabled(host.host.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            .sheet(isPresented: $addingKey) { KeyImportView { host.keyId = $0 } }
+            .sheet(isPresented: $addingKey) { KeyImportView() }
             .task {
                 hasPassword = (try? await Core.call("has_secret", ["id": host.id], as: Bool.self)) ?? false
             }
